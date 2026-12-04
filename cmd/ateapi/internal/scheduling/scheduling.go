@@ -129,9 +129,9 @@ type WorkerSource interface {
 
 type scheduler struct {
 	source WorkerSource
-	// intn returns a uniformly distributed random value in [0,n).
-	// Defaults to the global math/rand source
-	intn func(n int) int
+	// pick picks the worker among the candidates. Defaults to twoChoices
+	// with the global math/rand source.
+	pick picker
 	// pool reuses the candidate-index slices Schedule fills. Elements are
 	// pointer-free indices into workers, so pooled slices need no clearing
 	// and add no GC scan work.
@@ -144,14 +144,14 @@ type Option func(*scheduler)
 // WithIntn overrides the random source used to sample candidate pairs: when
 // n >= 2 candidates exist, Schedule calls intn(n) and then intn(n-1).
 func WithIntn(intn func(n int) int) Option {
-	return func(s *scheduler) { s.intn = intn }
+	return func(s *scheduler) { s.pick = twoChoices(intn) }
 }
 
 // New returns a Scheduler placing onto workers reported by source.
 func New(source WorkerSource, opts ...Option) Scheduler {
 	s := &scheduler{
 		source: source,
-		intn:   rand.Intn,
+		pick:   twoChoices(rand.Intn),
 		pool:   sync.Pool{New: func() any { return new([]int32) }},
 	}
 	for _, opt := range opts {
@@ -161,10 +161,8 @@ func New(source WorkerSource, opts ...Option) Scheduler {
 }
 
 // Schedule filters the fleet for the highest-fidelity candidates with room
-// (see filter), samples two at random (power of two choices), and returns the
-// less-loaded one, where load is the higher of actor-slot and
-// compute-resource utilization. Spreading across the warm pool avoids hotspots
-// until autoscaling reclaims idle workers.
+// (see filter) and picks one with twoChoices. Spreading across the warm pool
+// avoids hotspots until autoscaling reclaims idle workers.
 func (s *scheduler) Schedule(ctx context.Context, constraints Constraints) (Placement, error) {
 	workers, err := s.source.Workers()
 	if err != nil {
@@ -172,7 +170,7 @@ func (s *scheduler) Schedule(ctx context.Context, constraints Constraints) (Plac
 	}
 
 	buf := s.pool.Get().(*[]int32)
-	candidates, bestFidelity := filter(*buf, workers, constraints)
+	candidates, fidelity := filter(*buf, workers, constraints)
 	defer func() {
 		*buf = candidates[:0]
 		s.pool.Put(buf)
@@ -183,26 +181,11 @@ func (s *scheduler) Schedule(ctx context.Context, constraints Constraints) (Plac
 		}
 		return Placement{}, ErrNoCapacity
 	}
-	var picked *ateapi.Worker
-	if len(candidates) == 1 {
-		picked = workers[candidates[0]]
-	} else {
-		i := s.intn(len(candidates))
-		j := s.intn(len(candidates) - 1)
-		if j >= i {
-			j++
-		}
-		a := workers[candidates[i]]
-		b := workers[candidates[j]]
-		picked = a
-		if lessLoaded(b, a) {
-			picked = b
-		}
-	}
+	picked := s.pick(workers, candidates)
 	// Computing Booking once on the picked worker avoids storing it on every
 	// candidate in the loop.
 	booking, _ := Booking(picked, constraints)
-	return Placement{Worker: picked, Fidelity: bestFidelity, Booking: booking}, nil
+	return Placement{Worker: picked, Fidelity: fidelity, Booking: booking}, nil
 }
 
 // filter returns the indices into workers that Schedule picks from, appending
@@ -291,6 +274,31 @@ func doesNotFit(workers []*ateapi.Worker, constraints Constraints) bool {
 		}
 	}
 	return eligible
+}
+
+// picker returns the worker of one of candidates, which are indices into
+// workers. candidates is never empty.
+type picker func(workers []*ateapi.Worker, candidates []int32) *ateapi.Worker
+
+// twoChoices samples two distinct candidates with intn (power of two choices)
+// and returns the one lessLoaded ranks first, or the first sample on a tie.
+func twoChoices(intn func(n int) int) picker {
+	return func(workers []*ateapi.Worker, candidates []int32) *ateapi.Worker {
+		if len(candidates) == 1 {
+			return workers[candidates[0]]
+		}
+		i := intn(len(candidates))
+		j := intn(len(candidates) - 1)
+		if j >= i {
+			j++
+		}
+		a := workers[candidates[i]]
+		b := workers[candidates[j]]
+		if lessLoaded(b, a) {
+			return b
+		}
+		return a
+	}
 }
 
 // lessLoaded compares dominant utilization, the higher of actor-slot
