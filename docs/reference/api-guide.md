@@ -48,6 +48,9 @@ syntax.
 metadata; they do not affect actor scheduling. Actor selectors match
 `WorkerPool.metadata.labels`, not `WorkerPool.spec.template.labels`.
 
+The WorkerPool has a scale subresource, so a HorizontalPodAutoscaler can set
+`replicas`. See [WorkerPool autoscaling](../guides/workerpool-autoscaling.md).
+
 #### Worker security
 
 Substrate sets a fixed capability set for each sandbox runtime. Every worker

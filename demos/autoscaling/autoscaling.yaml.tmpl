@@ -1,0 +1,87 @@
+# Copyright 2026 The Agent Substrate Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# The pool starts with one worker, and each worker has room for one actor. A
+# second actor waits, and the HPA grows the pool up to 3 workers. The HPA reads
+# ate_workerpool_recommended_workers through prometheus-adapter.yaml, which
+# only works on kind. The workload is the counter binary from the counter demo.
+#
+# The ActorTemplate is not a CRD: it lives in autoscaling-template.yaml.tmpl
+# and is created through the ate API.
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ate-demo-autoscaling
+
+---
+
+apiVersion: ate.dev/v1
+kind: WorkerPool
+metadata:
+  name: autoscaling
+  namespace: ate-demo-autoscaling
+  labels:
+    workload: autoscaling
+spec:
+  replicas: 1
+  autoscaling:
+    minReplicas: 1
+    maxReplicas: 3
+  workerImage: ko://go.ate.dev/substrate/cmd/ateworker-gvisor
+  sandboxClasses:
+  - name: gvisor
+  template:
+    # Each worker advertises its container limits as capacity. Sizing CPU to
+    # one actor's limit in autoscaling-template.yaml.tmpl caps each worker at
+    # one running actor.
+    resources:
+      limits:
+        cpu: "1"
+        memory: 1Gi
+      requests:
+        cpu: 250m
+        memory: 1Gi
+
+---
+
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: autoscaling
+  namespace: ate-demo-autoscaling
+spec:
+  scaleTargetRef:
+    apiVersion: ate.dev/v1
+    kind: WorkerPool
+    name: autoscaling
+  # Match spec.autoscaling of the WorkerPool.
+  minReplicas: 1
+  maxReplicas: 3
+  metrics:
+  - type: External
+    external:
+      metric:
+        name: ate_workerpool_recommended_workers
+        selector:
+          matchLabels:
+            ate_workerpool_name: autoscaling
+      target:
+        type: AverageValue
+        averageValue: "1"
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 0
+    scaleDown:
+      selectPolicy: Disabled
