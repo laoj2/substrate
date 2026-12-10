@@ -945,6 +945,76 @@ groups:
       - ref: ate.sandbox.class
         requirement_level: required
 
+  - id: metric.ate.workerpool.recommended_workers
+    type: metric
+    metric_name: ate.workerpool.recommended_workers
+    instrument: gauge
+    unit: "{worker}"
+    stability: development
+    brief: The number of workers an autoscaled WorkerPool needs.
+    note: >
+      Each ateapi replica calculates it every 2 seconds. It places the actors
+      that wait for room on simulated workers of the pools, with the fit code
+      of the scheduler, and keeps the result between
+      spec.autoscaling.minReplicas and maxReplicas. Only pools with
+      spec.autoscaling and at least one registered worker have a series. An
+      HPA reads the value as an External metric. The replicas read the same
+      waiting actors but their worker caches can disagree for a few seconds,
+      so queries must take the maximum across replicas. A sum counts the pool
+      once for each replica. A replica reports nothing when its last
+      calculation is older than 10 seconds. A push backend, such as Cloud
+      Monitoring over OTLP, keeps the last sample of a replica that stops
+      reporting for its lookback window, so that sample stays in the maximum
+      until then.
+    annotations:
+      substrate:
+        emitted_by: [ateapi]
+        golden_signals: [saturation]
+        code_anchor: cmd/ateapi/internal/autoscaler/recommender.go
+        cuj: How many workers does my pool need now?
+    attributes:
+      - ref: ate.workerpool.namespace
+        requirement_level: required
+      - ref: ate.workerpool.name
+        requirement_level: required
+
+  - id: metric.ate.autoscaler.waiting_actors
+    type: metric
+    metric_name: ate.autoscaler.waiting_actors
+    instrument: gauge
+    unit: "{actor}"
+    stability: development
+    brief: The number of actors whose last resume found no worker with room.
+    note: >
+      Each ateapi replica reads it from PostgreSQL with each calculation of
+      ate.workerpool.recommended_workers. An actor counts until it gets a
+      worker, or until 2 minutes after its last resume that found no room.
+      Take the maximum across replicas.
+    annotations:
+      substrate:
+        emitted_by: [ateapi]
+        golden_signals: [saturation]
+        code_anchor: cmd/ateapi/internal/autoscaler/recommender.go
+        cuj: How many actors wait for a worker?
+
+  - id: metric.ate.autoscaler.unplaced_actors
+    type: metric
+    metric_name: ate.autoscaler.unplaced_actors
+    instrument: gauge
+    unit: "{actor}"
+    stability: development
+    brief: The number of waiting actors that no WorkerPool has room for.
+    note: >
+      These actors fit no worker of any pool, even after each autoscaled pool
+      grows to maxReplicas. Raise maxReplicas, or add a pool that can host
+      them. Take the maximum across replicas.
+    annotations:
+      substrate:
+        emitted_by: [ateapi]
+        golden_signals: [saturation]
+        code_anchor: cmd/ateapi/internal/autoscaler/recommender.go
+        cuj: Which actors can no pool size help?
+
   - id: metric.ate.worker.cpu.capacity
     type: metric
     metric_name: ate.worker.cpu.capacity

@@ -24,7 +24,7 @@ import (
 	"testing"
 	"time"
 
-	"go.opentelemetry.io/otel/metric/noop"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
@@ -45,6 +45,7 @@ import (
 	"go.ate.dev/substrate/internal/localca"
 	"go.ate.dev/substrate/internal/localjwtauthority"
 	"go.ate.dev/substrate/internal/preview"
+	atefake "go.ate.dev/substrate/pkg/client/clientset/versioned/fake"
 )
 
 const (
@@ -75,11 +76,15 @@ type Harness struct {
 	// previewGates are the preview gates enabled in ate-api.
 	previewGates []string
 
-	t        *testing.T
-	ctx      context.Context
-	pki      *pki
-	k8s      kubernetes.Interface
+	t   *testing.T
+	ctx context.Context
+	pki *pki
+	k8s kubernetes.Interface
+	// ate holds the WorkerPools that ate-api watches.
+	ate      *atefake.Clientset
 	listener *bufconn.Listener
+	// metrics reads the metrics ate-api exports.
+	metrics *sdkmetric.ManualReader
 
 	mu                    sync.Mutex
 	nodesByTestName       map[string]*Node
@@ -136,6 +141,8 @@ func New(t *testing.T, opts ...Option) *Harness {
 		t.Fatal(err)
 	}
 	h.k8s = kubefake.NewClientset()
+	h.ate = atefake.NewSimpleClientset()
+	h.metrics = sdkmetric.NewManualReader()
 
 	persistence := storetest.SetupPostgresPersistenceWithoutAuthz(t)
 	// Before ate-api starts, so Postgres holds the driver's CsiDriver from the start.
@@ -176,6 +183,7 @@ func New(t *testing.T, opts ...Option) *Harness {
 	srv, err := server.New(ctx, ctx, server.Config{
 		Store:           persistence,
 		KubeClient:      h.k8s,
+		AteClient:       h.ate,
 		AteletNamespace: ns,
 		AteletSPIFFEID:  installdefaults.AteletSPIFFEID(ns),
 		// Atelets are dialed in memory and without TLS, through the real
@@ -197,7 +205,7 @@ func New(t *testing.T, opts ...Option) *Harness {
 		TemplateResyncInterval:    templateResync,
 		TemplateReconcilerWorkers: controlapi.DefaultTemplateReconcilerWorkers,
 		PreviewGates:              preview.NewForTest(t, h.previewGates...),
-		Meter:                     noop.NewMeterProvider().Meter("ateapi"),
+		Meter:                     sdkmetric.NewMeterProvider(sdkmetric.WithReader(h.metrics)).Meter("ateapi"),
 	})
 	if err != nil {
 		t.Fatalf("building ate-api: %v", err)

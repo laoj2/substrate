@@ -21,11 +21,13 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"go.ate.dev/substrate/api/ateapi/v1"
+	atev1 "go.ate.dev/substrate/api/infra/k8s/ate/v1"
 	"go.ate.dev/substrate/api/objectstore/v1"
 	"go.ate.dev/substrate/cmd/ateapi/internal/apiauthn"
 	"go.ate.dev/substrate/cmd/ateapi/internal/authz"
@@ -40,6 +42,8 @@ import (
 	"go.ate.dev/substrate/internal/localjwtauthority"
 	"go.ate.dev/substrate/internal/preview"
 	"go.ate.dev/substrate/internal/volume"
+	"go.ate.dev/substrate/pkg/client/clientset/versioned"
+	"go.ate.dev/substrate/pkg/client/informers/externalversions"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"go.opentelemetry.io/otel/metric"
 	"google.golang.org/grpc"
@@ -49,6 +53,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
 )
@@ -70,6 +75,9 @@ type Config struct {
 	// KubeClient is the clientset for built-in Kubernetes resources, such as
 	// atelet pods.
 	KubeClient kubernetes.Interface
+	// AteClient is the clientset for ate.dev resources. The autoscaler reads
+	// WorkerPools with it.
+	AteClient versioned.Interface
 
 	// AteletNamespace is where the atelet pods run.
 	AteletNamespace string
@@ -111,6 +119,7 @@ type Server struct {
 	templateReconciler         *controlapi.ActorTemplateReconciler
 	workerAssignmentReconciler *controlapi.WorkerAssignmentReconciler
 	waitingRecorder            *autoscaler.Recorder
+	recommender                *autoscaler.Recommender
 }
 
 // New builds the server. It starts the worker cache and the informers, which
@@ -133,6 +142,13 @@ func New(ctx, startupCtx context.Context, cfg Config) (*Server, error) {
 
 	ateletPodInformerFactory.Start(ctx.Done())
 
+	// The autoscaler waits for this cache itself, so a WorkerPool watch that
+	// fails does not stop ate-api from serving.
+	ateFactory := externalversions.NewSharedInformerFactory(cfg.AteClient, 0)
+	workerPoolInformer := ateFactory.Ate().V1().WorkerPools()
+	workerPoolSynced := workerPoolInformer.Informer().HasSynced
+	ateFactory.Start(ctx.Done())
+
 	if err := cachesync.WaitForCacheSync(startupCtx, cacheSyncTimeout, requiredKubernetesCaches(ateletPodInformer)); err != nil {
 		return nil, fmt.Errorf("syncing required Kubernetes caches: %w", err)
 	}
@@ -144,6 +160,15 @@ func New(ctx, startupCtx context.Context, cfg Config) (*Server, error) {
 		return nil, fmt.Errorf("registering the worker resource metrics: %w", err)
 	}
 	recorder := autoscaler.NewRecorder(cfg.Store, waitingActorTTL)
+	recommender := autoscaler.NewRecommender(cfg.Store, workerCache.Workers, func() ([]*atev1.WorkerPool, error) {
+		if !workerPoolSynced() {
+			return nil, errors.New("the WorkerPool cache has not synced")
+		}
+		return workerPoolInformer.Lister().List(labels.Everything())
+	})
+	if err := recommender.RegisterMetrics(cfg.Meter); err != nil {
+		return nil, fmt.Errorf("registering the autoscaler metrics: %w", err)
+	}
 	instruments, err := controlapi.NewInstruments(cfg.Meter)
 	if err != nil {
 		return nil, fmt.Errorf("creating metric instruments: %w", err)
@@ -231,15 +256,17 @@ func New(ctx, startupCtx context.Context, cfg Config) (*Server, error) {
 		// Crash the Actors lost when a Worker's worker restarts.
 		workerAssignmentReconciler: controlapi.NewWorkerAssignmentReconciler(cfg.Store, workerCache, cfg.PreviewGates),
 		waitingRecorder:            recorder,
+		recommender:                recommender,
 	}, nil
 }
 
-// StartReconcilers starts the reconcilers and the waiting-actor recorder,
-// which run until ctx ends.
+// StartReconcilers starts the reconcilers and the autoscaler, which run until
+// ctx ends.
 func (s *Server) StartReconcilers(ctx context.Context) {
 	s.templateReconciler.Start(ctx)
 	s.workerAssignmentReconciler.Start(ctx)
 	go s.waitingRecorder.Run(ctx)
+	go s.recommender.Run(ctx)
 }
 
 // Close releases resources held by the server after gRPC serving stops.
