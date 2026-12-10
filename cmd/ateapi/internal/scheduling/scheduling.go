@@ -160,9 +160,7 @@ func New(source WorkerSource, opts ...Option) Scheduler {
 	return s
 }
 
-// Schedule filters the fleet for the highest-fidelity candidates with room
-// (see filter) and picks one with twoChoices. Spreading across the warm pool
-// avoids hotspots until autoscaling reclaims idle workers.
+// Schedule runs the fleet through schedule with twoChoices.
 func (s *scheduler) Schedule(ctx context.Context, constraints Constraints) (Placement, error) {
 	workers, err := s.source.Workers()
 	if err != nil {
@@ -170,22 +168,32 @@ func (s *scheduler) Schedule(ctx context.Context, constraints Constraints) (Plac
 	}
 
 	buf := s.pool.Get().(*[]int32)
-	candidates, fidelity := filter(*buf, workers, constraints)
-	defer func() {
-		*buf = candidates[:0]
-		s.pool.Put(buf)
-	}()
-	if len(candidates) == 0 {
+	defer s.pool.Put(buf)
+	placement := schedule(buf, workers, constraints, s.pick)
+	if placement.Worker == nil {
 		if doesNotFit(workers, constraints) {
 			return Placement{}, ErrDoesNotFit
 		}
 		return Placement{}, ErrNoCapacity
 	}
-	picked := s.pick(workers, candidates)
+	return placement, nil
+}
+
+// schedule filters workers for the highest-fidelity candidates with room, and
+// picks one with pick. It fills buf with the candidates and leaves it for reuse.
+// Spreading across the warm pool avoids hotspots until autoscaling reclaims
+// idle workers. It returns the zero Placement when no worker has room.
+func schedule(buf *[]int32, workers []*ateapi.Worker, constraints Constraints, pick picker) Placement {
+	candidates, fidelity := filter(*buf, workers, constraints)
+	*buf = candidates[:0]
+	if len(candidates) == 0 {
+		return Placement{}
+	}
+	picked := pick(workers, candidates)
 	// Computing Booking once on the picked worker avoids storing it on every
 	// candidate in the loop.
 	booking, _ := Booking(picked, constraints)
-	return Placement{Worker: picked, Fidelity: fidelity, Booking: booking}, nil
+	return Placement{Worker: picked, Fidelity: fidelity, Booking: booking}
 }
 
 // filter returns the indices into workers that Schedule picks from, appending
@@ -299,6 +307,19 @@ func twoChoices(intn func(n int) int) picker {
 		}
 		return a
 	}
+}
+
+// leastLoaded returns the candidate lessLoaded ranks first, or the first one on
+// a tie. ProposeWorkers picks with it, so each call and each ateapi replica
+// proposes the same sizes.
+func leastLoaded(workers []*ateapi.Worker, candidates []int32) *ateapi.Worker {
+	best := workers[candidates[0]]
+	for _, idx := range candidates[1:] {
+		if lessLoaded(workers[idx], best) {
+			best = workers[idx]
+		}
+	}
+	return best
 }
 
 // lessLoaded compares dominant utilization, the higher of actor-slot
