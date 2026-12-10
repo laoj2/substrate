@@ -953,7 +953,9 @@ groups:
     stability: development
     brief: The number of workers an autoscaled WorkerPool needs.
     note: >
-      Each ateapi replica calculates it every 2 seconds. It places the actors
+      Only ateapi with the WorkerPoolAutoscaling preview gate reports it and
+      the ate.autoscaler gauges. Each ateapi replica calculates it every 2
+      seconds. It places the actors
       that wait for room on simulated workers of the pools, with the fit code
       of the scheduler, and keeps the result between
       spec.autoscaling.minReplicas and maxReplicas. Only pools with

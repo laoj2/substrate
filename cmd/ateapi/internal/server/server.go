@@ -75,8 +75,8 @@ type Config struct {
 	// KubeClient is the clientset for built-in Kubernetes resources, such as
 	// atelet pods.
 	KubeClient kubernetes.Interface
-	// AteClient is the clientset for ate.dev resources. The autoscaler reads
-	// WorkerPools with it.
+	// AteClient is the clientset for ate.dev resources. With the
+	// WorkerPoolAutoscaling gate, the autoscaler reads WorkerPools with it.
 	AteClient versioned.Interface
 
 	// AteletNamespace is where the atelet pods run.
@@ -142,13 +142,6 @@ func New(ctx, startupCtx context.Context, cfg Config) (*Server, error) {
 
 	ateletPodInformerFactory.Start(ctx.Done())
 
-	// The autoscaler waits for this cache itself, so a WorkerPool watch that
-	// fails does not stop ate-api from serving.
-	ateFactory := externalversions.NewSharedInformerFactory(cfg.AteClient, 0)
-	workerPoolInformer := ateFactory.Ate().V1().WorkerPools()
-	workerPoolSynced := workerPoolInformer.Informer().HasSynced
-	ateFactory.Start(ctx.Done())
-
 	if err := cachesync.WaitForCacheSync(startupCtx, cacheSyncTimeout, requiredKubernetesCaches(ateletPodInformer)); err != nil {
 		return nil, fmt.Errorf("syncing required Kubernetes caches: %w", err)
 	}
@@ -159,15 +152,22 @@ func New(ctx, startupCtx context.Context, cfg Config) (*Server, error) {
 	if err := controlapi.RegisterWorkerResources(cfg.Meter, workerCache.Workers); err != nil {
 		return nil, fmt.Errorf("registering the worker resource metrics: %w", err)
 	}
-	recorder := autoscaler.NewRecorder(cfg.Store, waitingActorTTL)
-	recommender := autoscaler.NewRecommender(cfg.Store, workerCache.Workers, func() ([]*atev1.WorkerPool, error) {
-		if !workerPoolSynced() {
-			return nil, errors.New("the WorkerPool cache has not synced")
+	var (
+		recorder    *autoscaler.Recorder
+		recommender *autoscaler.Recommender
+		// waiting stays a nil interface when the gate is off.
+		waiting controlapi.WaitingRecorder
+	)
+	if cfg.PreviewGates.IsEnabled(preview.GateWorkerPoolAutoscaling) {
+		if cfg.AteClient == nil {
+			return nil, errors.New("AteClient must be set with the WorkerPoolAutoscaling preview gate")
 		}
-		return workerPoolInformer.Lister().List(labels.Everything())
-	})
-	if err := recommender.RegisterMetrics(cfg.Meter); err != nil {
-		return nil, fmt.Errorf("registering the autoscaler metrics: %w", err)
+		recorder = autoscaler.NewRecorder(cfg.Store, waitingActorTTL)
+		waiting = recorder
+		var err error
+		if recommender, err = newRecommender(ctx, cfg, workerCache); err != nil {
+			return nil, err
+		}
 	}
 	instruments, err := controlapi.NewInstruments(cfg.Meter)
 	if err != nil {
@@ -195,7 +195,7 @@ func New(ctx, startupCtx context.Context, cfg Config) (*Server, error) {
 		cfg.ActorIDCAs,
 		cfg.SnapshotLocation,
 		cfg.PreviewGates,
-		recorder,
+		waiting,
 	)
 
 	methodGates, err := controlapi.PreviewMethodGates(ateapi.File_api_ateapi_v1_ateapi_proto.Services())
@@ -260,13 +260,36 @@ func New(ctx, startupCtx context.Context, cfg Config) (*Server, error) {
 	}, nil
 }
 
-// StartReconcilers starts the reconcilers and the autoscaler, which run until
-// ctx ends.
+// StartReconcilers starts the reconcilers, and the autoscaler with the
+// WorkerPoolAutoscaling gate. They run until ctx ends.
 func (s *Server) StartReconcilers(ctx context.Context) {
 	s.templateReconciler.Start(ctx)
 	s.workerAssignmentReconciler.Start(ctx)
-	go s.waitingRecorder.Run(ctx)
-	go s.recommender.Run(ctx)
+	if s.waitingRecorder != nil {
+		go s.waitingRecorder.Run(ctx)
+		go s.recommender.Run(ctx)
+	}
+}
+
+// newRecommender starts the WorkerPool informer and returns a Recommender
+// that reads it. The Recommender waits for the cache itself, so a WorkerPool
+// watch that fails does not stop ate-api from serving.
+func newRecommender(ctx context.Context, cfg Config, workerCache *workercache.Cache) (*autoscaler.Recommender, error) {
+	ateFactory := externalversions.NewSharedInformerFactory(cfg.AteClient, 0)
+	workerPoolInformer := ateFactory.Ate().V1().WorkerPools()
+	workerPoolSynced := workerPoolInformer.Informer().HasSynced
+	ateFactory.Start(ctx.Done())
+
+	recommender := autoscaler.NewRecommender(cfg.Store, workerCache.Workers, func() ([]*atev1.WorkerPool, error) {
+		if !workerPoolSynced() {
+			return nil, errors.New("the WorkerPool cache has not synced")
+		}
+		return workerPoolInformer.Lister().List(labels.Everything())
+	})
+	if err := recommender.RegisterMetrics(cfg.Meter); err != nil {
+		return nil, fmt.Errorf("registering the autoscaler metrics: %w", err)
+	}
+	return recommender, nil
 }
 
 // Close releases resources held by the server after gRPC serving stops.

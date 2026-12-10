@@ -116,12 +116,12 @@ type ActorWorkflow struct {
 	objectStorePlugin       objectstore.ControlProviderClient
 	clusterSnapshotLocation string
 	gates                   *preview.Gates
-	waiting                 waitingRecorder
+	waiting                 WaitingRecorder
 }
 
-// waitingRecorder records the actors whose resume found no worker with room,
-// and the actors that resumed.
-type waitingRecorder interface {
+// WaitingRecorder records the actors whose resume found no worker with room,
+// and the actors that stopped waiting.
+type WaitingRecorder interface {
 	Record(a store.WaitingActor)
 	Resolve(actorUID string, version int64)
 }
@@ -142,7 +142,7 @@ func NewActorWorkflow(
 	pluginRegistry VolumePluginRegistry,
 	objectStorePlugin objectstore.ControlProviderClient,
 	gates *preview.Gates,
-	waiting waitingRecorder,
+	waiting WaitingRecorder,
 ) *ActorWorkflow {
 	return &ActorWorkflow{
 		store:                store,

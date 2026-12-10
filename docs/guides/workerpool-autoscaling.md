@@ -14,6 +14,7 @@ ate-api-server gives advice only. You write one HorizontalPodAutoscaler (HPA) fo
 
 ## Requirements
 
+- Start ate-api-server with the `WorkerPoolAutoscaling` [preview gate](../reference/preview-gates.md). Without the gate, ate-api-server ignores `spec.autoscaling`.
 - Set `spec.autoscaling` on the WorkerPool. `maxReplicas` is required. `minReplicas` is 1 or more, and defaults to 1. A new worker is a copy of a registered worker of the pool, so a pool with no workers cannot grow.
 - Give the HPA the same `minReplicas` and `maxReplicas` as the WorkerPool. ate-api-server does not read the HPA. If the HPA `maxReplicas` is smaller, the actors that wait do not go to another pool.
 - Set `target` to `AverageValue: 1`. The HPA then sets the size to the metric value, rounded up.

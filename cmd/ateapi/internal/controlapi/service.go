@@ -94,7 +94,7 @@ func NewRPCService(
 	actorIDCAPool localca.Pool,
 	snapshotLocation string,
 	gates *preview.Gates,
-	waiting waitingRecorder,
+	waiting WaitingRecorder,
 ) (*RPCService, *ServiceImpl) {
 	impl := newServiceImpl(persistence, gates)
 	impl.clusterSnapshotLocation = snapshotLocation

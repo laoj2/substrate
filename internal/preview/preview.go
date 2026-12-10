@@ -94,6 +94,11 @@ const (
 	// field and snapshots are stored under ate-api-server's
 	// --snapshot-location.
 	GatePerTemplateSnapshotLocation Gate = "PerTemplateSnapshotLocation"
+
+	// GateWorkerPoolAutoscaling controls whether ate-api-server records the
+	// actors that find no worker with room and exports the recommended size
+	// of each WorkerPool that sets spec.autoscaling.
+	GateWorkerPoolAutoscaling Gate = "WorkerPoolAutoscaling"
 )
 
 // All is the pseudo-gate name that enables every known gate.
@@ -160,6 +165,13 @@ var realGates = map[Gate]GateInfo{
 		Docs: []DocLink{
 			{Title: "Snapshot Storage Layout", Path: "api-guide.md#snapshot-storage-layout"},
 			{Title: "Snapshot storage", Path: "../guides/operator-install.md#snapshot-storage"},
+		},
+	},
+	GateWorkerPoolAutoscaling: {
+		IntroducedIn: "v1.2",
+		Description:  "Exports the number of workers each WorkerPool with `spec.autoscaling` needs for its actors and the actors that wait for room, as `ate.workerpool.recommended_workers`, so a HorizontalPodAutoscaler can size the pool.",
+		Docs: []DocLink{
+			{Title: "WorkerPool Autoscaling", Path: "../guides/workerpool-autoscaling.md"},
 		},
 	},
 }

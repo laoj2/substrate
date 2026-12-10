@@ -92,4 +92,12 @@ Lets each `ActorTemplate` store actor snapshots under its own object-storage URI
 - Version: introduced in v1.0 (off by default).
 - Docs: [Snapshot Storage Layout](api-guide.md#snapshot-storage-layout), [Snapshot storage](../guides/operator-install.md#snapshot-storage)
 
+### `WorkerPoolAutoscaling`
+
+Exports the number of workers each WorkerPool with `spec.autoscaling` needs for its actors and the actors that wait for room, as `ate.workerpool.recommended_workers`, so a HorizontalPodAutoscaler can size the pool.
+
+- Enable: `--preview=WorkerPoolAutoscaling` on the server (no client opt-in required).
+- Version: introduced in v1.2 (off by default).
+- Docs: [WorkerPool Autoscaling](../guides/workerpool-autoscaling.md)
+
 <!-- END GENERATED: preview-gates -->

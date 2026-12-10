@@ -81,7 +81,8 @@ spec:
                   for its actors and for the actors that wait for room, as the
                   ate.workerpool.recommended_workers metric. The HPA reads it and writes
                   replicas. Without autoscaling, the pool keeps replicas, and actors that
-                  need more room go to a pool that has autoscaling.
+                  need more room go to a pool that has autoscaling. ate-api-server ignores
+                  autoscaling unless it runs with the WorkerPoolAutoscaling preview gate.
                 properties:
                   maxReplicas:
                     description: |-

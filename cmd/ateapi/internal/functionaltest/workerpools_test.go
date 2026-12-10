@@ -22,6 +22,7 @@ import (
 
 	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/cmd/ateapi/internal/functionaltest/harness"
+	"go.ate.dev/substrate/internal/preview"
 )
 
 // An autoscaled pool of one worker with room for one actor gets a
@@ -30,7 +31,7 @@ import (
 // workers for the pool.
 func TestWorkerPool_RecommendsWorkerForWaitingActor(t *testing.T) {
 	t.Parallel()
-	h := harness.New(t)
+	h := harness.New(t, harness.WithPreviewServer(preview.GateWorkerPoolAutoscaling))
 	as := h.CreateAtespace("team-a")
 	pool := h.CreateWorkerPool("pool1", nil)
 	h.Autoscale(pool, 1, 3)
