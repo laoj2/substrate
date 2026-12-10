@@ -29,6 +29,7 @@ import (
 	ateenvv1alpha "go.ate.dev/substrate/internal/proto/ateenv/v1alpha"
 	"go.ate.dev/substrate/internal/proto/ateletpb"
 	"go.ate.dev/substrate/internal/proto/ateworkerpb"
+	"go.ate.dev/substrate/internal/proto/autoscalerpb"
 	"go.ate.dev/substrate/internal/proto/clientsideboundarypb"
 	"go.ate.dev/substrate/internal/proto/glutton"
 	"go.ate.dev/substrate/internal/proto/grpcechopb"
@@ -363,6 +364,7 @@ func TestNeedsRedactionIsSafeUnderConcurrentFirstUse(t *testing.T) {
 var ourProtoFiles = []protoreflect.FileDescriptor{
 	ateapi.File_api_ateapi_v1_ateapi_proto,
 	ateenvv1alpha.File_internal_proto_ateenv_v1alpha_guest_proto,
+	autoscalerpb.File_internal_proto_autoscalerpb_autoscaler_proto,
 	ateletpb.File_internal_proto_ateletpb_atelet_proto,
 	ateworkerpb.File_internal_proto_ateworkerpb_ateworker_proto,
 	ateconfigpb.File_pkg_proto_ateconfigpb_apiconfig_proto,

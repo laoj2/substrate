@@ -18,6 +18,7 @@ import (
 	"context"
 	"maps"
 	"sync"
+	"time"
 
 	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/api/objectstore/v1"
@@ -202,4 +203,19 @@ func newServiceImpl(
 // Pass-through.
 func (s *ServiceImpl) AcquireLease(ctx context.Context, key string) (*store.Lease, error) {
 	return s.store.AcquireLease(ctx, key)
+}
+
+// Pass-through.
+func (s *ServiceImpl) UpsertWaitingActors(ctx context.Context, actors []store.WaitingActor, ttl time.Duration) error {
+	return s.store.UpsertWaitingActors(ctx, actors, ttl)
+}
+
+// Pass-through.
+func (s *ServiceImpl) ResolveWaitingActors(ctx context.Context, resolved []store.ResolvedActor, ttl time.Duration) error {
+	return s.store.ResolveWaitingActors(ctx, resolved, ttl)
+}
+
+// Pass-through.
+func (s *ServiceImpl) ListWaitingActorGroups(ctx context.Context) ([]store.WaitingActorGroup, error) {
+	return s.store.ListWaitingActorGroups(ctx)
 }

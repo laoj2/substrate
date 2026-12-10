@@ -496,7 +496,8 @@ func pgErrConstraint(err error) string {
 }
 
 const (
-	// Paces the maintenance loop (outbox partitions and expired leases).
+	// Paces the maintenance loop (outbox partitions, expired leases, and
+	// expired waiting actors).
 	maintenanceInterval = time.Minute
 
 	// Bounds a maintenance pass to prevent indefinite hangs (e.g., from lock waits)
@@ -504,8 +505,9 @@ const (
 	maintenancePassTimeout = 5 * time.Minute
 )
 
-// Maintains worker_outbox partitions and reaps expired leases on a fixed
-// timer. The two are independent: a failure in one still lets the other run.
+// Maintains worker_outbox partitions and reaps expired leases and waiting
+// actors on a fixed timer. The steps are independent: a failure in one still
+// lets the others run.
 func (p *Persistence) maintenance(ctx context.Context) {
 	ticker := time.NewTicker(maintenanceInterval)
 	defer ticker.Stop()
@@ -523,6 +525,9 @@ func (p *Persistence) maintenance(ctx context.Context) {
 			slog.WarnContext(ctx, "expired lease cleanup failed", slog.Int64("deleted", deleted), slog.Any("err", err))
 		} else if deleted > 0 {
 			slog.InfoContext(ctx, "removed expired PostgreSQL leases", slog.Int64("deleted", deleted))
+		}
+		if deleted, err := p.cleanupExpiredWaitingActors(passCtx); err != nil && ctx.Err() == nil {
+			slog.WarnContext(ctx, "expired waiting actor cleanup failed", slog.Int64("deleted", deleted), slog.Any("err", err))
 		}
 		cancel()
 	}

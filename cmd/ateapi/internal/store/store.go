@@ -20,8 +20,10 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"go.ate.dev/substrate/api/ateapi/v1"
+	"go.ate.dev/substrate/internal/proto/autoscalerpb"
 	"go.ate.dev/substrate/internal/resources"
 )
 
@@ -432,6 +434,42 @@ type Interface interface {
 	// held and renewed automatically until the returned Lease is closed.
 	// Returns ErrLeaseConflict if the lease is already held by another client.
 	AcquireLease(ctx context.Context, key string) (*Lease, error)
+
+	// UpsertWaitingActors writes the actors and sets each row to expire ttl
+	// from now, by the database clock. It keeps a stored row of a newer
+	// ActorVersion. Each ActorUID must appear once in actors.
+	UpsertWaitingActors(ctx context.Context, actors []WaitingActor, ttl time.Duration) error
+
+	// ResolveWaitingActors marks each actor as no longer waiting, unless its
+	// row has the same or a newer ActorVersion. The mark expires ttl from now,
+	// and until then UpsertWaitingActors keeps it over the row of an older
+	// version.
+	ResolveWaitingActors(ctx context.Context, resolved []ResolvedActor, ttl time.Duration) error
+
+	// ListWaitingActorGroups counts the rows that wait and have not expired,
+	// of actors with no worker assignment, by identical constraints.
+	ListWaitingActorGroups(ctx context.Context) ([]WaitingActorGroup, error)
+}
+
+// WaitingActor is an actor whose last resume found no worker with room.
+type WaitingActor struct {
+	ActorUID string
+	// ActorVersion is the version of the actor that the resume read.
+	ActorVersion int64
+	Actor        *autoscalerpb.WaitingActor
+}
+
+// ResolvedActor is an actor that stopped waiting, with its version after the
+// write that resumed, suspended, or marked it for deletion.
+type ResolvedActor struct {
+	ActorUID     string
+	ActorVersion int64
+}
+
+// WaitingActorGroup is the count of waiting actors with the same constraints.
+type WaitingActorGroup struct {
+	Actor *autoscalerpb.WaitingActor
+	Count int
 }
 
 // Precondition holds validation checks that allow callers to enforce that
