@@ -29,6 +29,7 @@ import (
 	"go.ate.dev/substrate/api/objectstore/v1"
 	"go.ate.dev/substrate/cmd/ateapi/internal/apiauthn"
 	"go.ate.dev/substrate/cmd/ateapi/internal/authz"
+	"go.ate.dev/substrate/cmd/ateapi/internal/autoscaler"
 	"go.ate.dev/substrate/cmd/ateapi/internal/controlapi"
 	"go.ate.dev/substrate/cmd/ateapi/internal/store"
 	"go.ate.dev/substrate/cmd/ateapi/internal/workercache"
@@ -57,6 +58,11 @@ const maxRPCDeadline = 10 * time.Minute
 
 // cacheSyncTimeout bounds the startup wait for required Kubernetes caches.
 const cacheSyncTimeout = time.Minute
+
+// waitingActorTTL is how long the autoscaler counts an actor after its last
+// resume that found no worker with room. Keep it longer than the metrics
+// export interval plus the HPA sync period.
+const waitingActorTTL = 2 * time.Minute
 
 // Config is what the server takes from its environment.
 type Config struct {
@@ -104,6 +110,7 @@ type Server struct {
 	controlSrv                 *controlapi.RPCService
 	templateReconciler         *controlapi.ActorTemplateReconciler
 	workerAssignmentReconciler *controlapi.WorkerAssignmentReconciler
+	waitingRecorder            *autoscaler.Recorder
 }
 
 // New builds the server. It starts the worker cache and the informers, which
@@ -136,6 +143,7 @@ func New(ctx, startupCtx context.Context, cfg Config) (*Server, error) {
 	if err := controlapi.RegisterWorkerResources(cfg.Meter, workerCache.Workers); err != nil {
 		return nil, fmt.Errorf("registering the worker resource metrics: %w", err)
 	}
+	recorder := autoscaler.NewRecorder(cfg.Store, waitingActorTTL)
 	instruments, err := controlapi.NewInstruments(cfg.Meter)
 	if err != nil {
 		return nil, fmt.Errorf("creating metric instruments: %w", err)
@@ -162,6 +170,7 @@ func New(ctx, startupCtx context.Context, cfg Config) (*Server, error) {
 		cfg.ActorIDCAs,
 		cfg.SnapshotLocation,
 		cfg.PreviewGates,
+		recorder,
 	)
 
 	methodGates, err := controlapi.PreviewMethodGates(ateapi.File_api_ateapi_v1_ateapi_proto.Services())
@@ -221,13 +230,16 @@ func New(ctx, startupCtx context.Context, cfg Config) (*Server, error) {
 		templateReconciler: templateReconciler,
 		// Crash the Actors lost when a Worker's worker restarts.
 		workerAssignmentReconciler: controlapi.NewWorkerAssignmentReconciler(cfg.Store, workerCache, cfg.PreviewGates),
+		waitingRecorder:            recorder,
 	}, nil
 }
 
-// StartReconcilers starts the reconcilers, which run until ctx ends.
+// StartReconcilers starts the reconcilers and the waiting-actor recorder,
+// which run until ctx ends.
 func (s *Server) StartReconcilers(ctx context.Context) {
 	s.templateReconciler.Start(ctx)
 	s.workerAssignmentReconciler.Start(ctx)
+	go s.waitingRecorder.Run(ctx)
 }
 
 // Close releases resources held by the server after gRPC serving stops.

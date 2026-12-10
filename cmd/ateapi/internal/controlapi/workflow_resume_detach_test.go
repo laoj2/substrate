@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	gocmp "github.com/google/go-cmp/cmp"
 	"go.ate.dev/substrate/api/ateapi/v1"
 	"go.ate.dev/substrate/cmd/ateapi/internal/scheduling"
 	"go.ate.dev/substrate/cmd/ateapi/internal/store"
@@ -32,9 +33,11 @@ import (
 	"go.ate.dev/substrate/internal/ateattr"
 	"go.ate.dev/substrate/internal/installdefaults"
 	"go.ate.dev/substrate/internal/proto/ateletpb"
+	"go.ate.dev/substrate/internal/proto/autoscalerpb"
 	"go.ate.dev/substrate/internal/resources"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/testing/protocmp"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -427,6 +430,8 @@ func TestResumeActor_DetachesFromFullNode(t *testing.T) {
 		// afterFirstSchedule runs once the first Schedule call returns, before
 		// the detach.
 		afterFirstSchedule func(t *testing.T, ctx context.Context, st store.Interface, w *ActorWorkflow, workers map[string]*ateapi.Worker, actorRef resources.ActorRef)
+		// unpinned leaves the actor with no assigned node.
+		unpinned bool
 		// limits are the template's limits. The workers report no CPU or
 		// memory, so any limit makes the actor larger than every worker.
 		limits *ateapi.Resources
@@ -440,6 +445,8 @@ func TestResumeActor_DetachesFromFullNode(t *testing.T) {
 		// wantFidelity is the fidelity of the restore, when it is not MEMORY.
 		wantFidelity ateletpb.SnapshotFidelity
 		wantOutcomes []string
+		// wantWaiting is whether the resume records a waiting actor.
+		wantWaiting bool
 	}{
 		{
 			name:         "node-1 full: detaches and resumes on node-2",
@@ -457,6 +464,15 @@ func TestResumeActor_DetachesFromFullNode(t *testing.T) {
 			node2Full:    true,
 			wantCode:     codes.ResourceExhausted,
 			wantOutcomes: []string{ateattr.SchedulerOutcomeNoCapacity},
+			wantWaiting:  true,
+		},
+		{
+			name:         "not pinned and both nodes full: ResourceExhausted",
+			node2Full:    true,
+			unpinned:     true,
+			wantCode:     codes.ResourceExhausted,
+			wantOutcomes: []string{ateattr.SchedulerOutcomeNoCapacity},
+			wantWaiting:  true,
 		},
 		{
 			name:         "no worker fits the actor: FailedPrecondition without detaching",
@@ -624,13 +640,17 @@ func TestResumeActor_DetachesFromFullNode(t *testing.T) {
 			snap := newPausedSnapshot(t, 1, ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY, "", "pause-snap-1", "node-1")
 			snap.SandboxRuntime = testSandboxRuntime()
 			seedWorkflowActor(t, ctx, st, actorRef, "ns", "tmpl1", ateapi.ActorState_ACTOR_STATE_SUSPENDED, func(a *ateapi.Actor) {
-				a.Status.AssignedNode = "node-1"
+				if !tt.unpinned {
+					a.Status.AssignedNode = "node-1"
+				}
 				a.Status.LastAssignedGeneration = 1
 				a.Status.Snapshots = []*ateapi.Snapshot{proto.CloneOf(snap)}
 			})
 			w, atelet := newDetachTestWorkflow(t, ctx, st)
 			instruments, reader := newAssignmentReader(t)
 			w.instruments = instruments
+			waiting := &fakeWaiting{}
+			w.waiting = waiting
 			addAteletOnNode(t, w, "node-2")
 			addAteletOnNode(t, w, "node-3")
 			atelet.detachState = detachedState(snap)
@@ -647,6 +667,32 @@ func TestResumeActor_DetachesFromFullNode(t *testing.T) {
 			got, resumed, err := w.ResumeActor(ctx, actorRef, store.Precondition{})
 			if code := apierror.Code(err); code != tt.wantCode {
 				t.Fatalf("ResumeActor() = %v, want code %v", err, tt.wantCode)
+			}
+			var wantWaiting []store.WaitingActor
+			if tt.wantWaiting {
+				// The version is the stored one, so the row counts until the
+				// actor changes.
+				stored := mustReadActor(t, ctx, st, actorRef)
+				wantWaiting = []store.WaitingActor{{
+					ActorUID:     stored.GetMetadata().GetUid(),
+					ActorVersion: stored.GetMetadata().GetVersion(),
+					Actor: &autoscalerpb.WaitingActor{
+						SandboxClass:    snap.GetSandboxRuntime().GetSandboxClass(),
+						SnapshotRuntime: snap.GetSandboxRuntime(),
+						Limits:          tt.limits,
+					},
+				}}
+			}
+			if diff := gocmp.Diff(wantWaiting, waiting.recorded, protocmp.Transform()); diff != "" {
+				t.Errorf("recorded waiting actors mismatch (-want +got):\n%s", diff)
+			}
+			var wantResolved []store.ResolvedActor
+			if tt.wantCode == codes.OK {
+				stored := mustReadActor(t, ctx, st, actorRef)
+				wantResolved = []store.ResolvedActor{{ActorUID: stored.GetMetadata().GetUid(), ActorVersion: stored.GetMetadata().GetVersion()}}
+			}
+			if diff := gocmp.Diff(wantResolved, waiting.resolved); diff != "" {
+				t.Errorf("resolved actors mismatch (-want +got):\n%s", diff)
 			}
 			_, outcomes := assignmentObservations(t, reader)
 			if !slices.Equal(outcomes, tt.wantOutcomes) {
@@ -1036,4 +1082,18 @@ func (s *afterFirstScheduleScheduler) Schedule(ctx context.Context, c scheduling
 		s.after()
 	}
 	return placement, err
+}
+
+// fakeWaiting keeps the actors that ResumeActor records as waiting.
+type fakeWaiting struct {
+	recorded []store.WaitingActor
+	resolved []store.ResolvedActor
+}
+
+func (f *fakeWaiting) Record(a store.WaitingActor) {
+	f.recorded = append(f.recorded, a)
+}
+
+func (f *fakeWaiting) Resolve(actorUID string, version int64) {
+	f.resolved = append(f.resolved, store.ResolvedActor{ActorUID: actorUID, ActorVersion: version})
 }

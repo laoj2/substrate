@@ -116,6 +116,14 @@ type ActorWorkflow struct {
 	objectStorePlugin       objectstore.ControlProviderClient
 	clusterSnapshotLocation string
 	gates                   *preview.Gates
+	waiting                 waitingRecorder
+}
+
+// waitingRecorder records the actors whose resume found no worker with room,
+// and the actors that resumed.
+type waitingRecorder interface {
+	Record(a store.WaitingActor)
+	Resolve(actorUID string, version int64)
 }
 
 // NewActorWorkflow creates a new ActorWorkflow. instruments may be nil.
@@ -123,6 +131,8 @@ type ActorWorkflow struct {
 // objectStorePlugin may be nil, which leaves external snapshots in place instead
 // of copying and releasing them. Only tests that never reach those steps pass
 // nil; ate-api always builds one.
+//
+// waiting may be nil, which records no waiting actors.
 func NewActorWorkflow(
 	store actorWorkflowStore,
 	workerCache *workercache.Cache,
@@ -132,6 +142,7 @@ func NewActorWorkflow(
 	pluginRegistry VolumePluginRegistry,
 	objectStorePlugin objectstore.ControlProviderClient,
 	gates *preview.Gates,
+	waiting waitingRecorder,
 ) *ActorWorkflow {
 	return &ActorWorkflow{
 		store:                store,
@@ -143,6 +154,7 @@ func NewActorWorkflow(
 		pluginRegistry:       pluginRegistry,
 		objectStorePlugin:    objectStorePlugin,
 		gates:                gates,
+		waiting:              waiting,
 	}
 }
 

@@ -77,6 +77,8 @@ func TestDeleteActorWorkflow_ExecutionPaths(t *testing.T) {
 			st, cleanup := storetest.SetupTestStore(t)
 			defer cleanup()
 			w := newTestActorWorkflow(t, st, "ns", "tmpl1")
+			waiting := &fakeWaiting{}
+			w.waiting = waiting
 
 			actorRef := resources.ActorRef{Atespace: "team-a", Name: "id1"}
 			tmplName := "tmpl1"
@@ -84,6 +86,10 @@ func TestDeleteActorWorkflow_ExecutionPaths(t *testing.T) {
 				tmplName = "missing-tmpl"
 			}
 			seedWorkflowActor(t, ctx, st, actorRef, "ns", tmplName, tc.seedState)
+			seeded, err := st.GetActor(ctx, actorRef)
+			if err != nil {
+				t.Fatalf("GetActor: %v", err)
+			}
 			if tc.markActorForDeletion {
 				if _, err := st.MarkActorForDeletion(ctx, actorRef, store.Precondition{}, nil); err != nil {
 					t.Fatalf("MarkActorForDeletion: %v", err)
@@ -99,6 +105,11 @@ func TestDeleteActorWorkflow_ExecutionPaths(t *testing.T) {
 			}
 			if _, err := st.GetActor(ctx, actorRef); err == nil {
 				t.Errorf("expected actor to be deleted from store, but it still exists")
+			}
+			// A waiting row holds the seeded version or an older one, so the
+			// resolve must be newer.
+			if got := waiting.resolved; len(got) != 1 || got[0].ActorUID != seeded.GetMetadata().GetUid() || got[0].ActorVersion <= seeded.GetMetadata().GetVersion() {
+				t.Errorf("resolved actors = %v, want one for UID %s at a version above %d", got, seeded.GetMetadata().GetUid(), seeded.GetMetadata().GetVersion())
 			}
 		})
 	}
@@ -509,7 +520,7 @@ func TestDeleteActor_CollectsInFlightSnapshotWithoutTemplate(t *testing.T) {
 	ctx := context.Background()
 	persistence := newTestPersistence(t)
 	objects := objectstoretest.New()
-	w := NewActorWorkflow(persistence, nil, nil, nil, "", nil, objectstoreplugintest.ControlClient(objects), testGates)
+	w := NewActorWorkflow(persistence, nil, nil, nil, "", nil, objectstoreplugintest.ControlClient(objects), testGates, nil)
 
 	actorRef := resources.ActorRef{Atespace: "team-a", Name: "actor-1"}
 	actor := storetest.MustCreateActor(t, ctx, persistence, &ateapi.Actor{
@@ -695,7 +706,7 @@ func TestDeleteActorWorkflow_RetryKeepsAdmission(t *testing.T) {
 	ctx := context.Background()
 	persistence := newTestPersistence(t)
 	objects := objectstoretest.New()
-	w := NewActorWorkflow(persistence, nil, nil, nil, "", nil, objectstoreplugintest.ControlClient(objects), testGates)
+	w := NewActorWorkflow(persistence, nil, nil, nil, "", nil, objectstoreplugintest.ControlClient(objects), testGates, nil)
 
 	actorRef := resources.ActorRef{Atespace: "team-a", Name: "actor-1"}
 	actor := storetest.MustCreateActor(t, ctx, persistence, &ateapi.Actor{

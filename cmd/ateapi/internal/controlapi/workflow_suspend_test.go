@@ -77,6 +77,37 @@ func TestSuspendActor_LifecycleOpNamesWorkerPool(t *testing.T) {
 	}
 }
 
+// A suspend resolves the actor at its suspended version, so that a waiting row
+// left from an earlier resume is deleted.
+func TestSuspendActor_ResolvesWaiting(t *testing.T) {
+	ctx := context.Background()
+	persistence := newTestPersistence(t)
+	seedSuspendTemplate(t, ctx, persistence, &ateapi.SnapshotConfig{PreferredFidelity: ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY})
+	w, _ := newWireCaptureWorkflow(t, persistence)
+	waiting := &fakeWaiting{}
+	w.waiting = waiting
+	actorRef := resources.ActorRef{Atespace: "team-a", Name: "actor-1"}
+	actor := storetest.MustCreateActor(t, ctx, persistence, &ateapi.Actor{
+		Metadata:      &ateapi.ResourceMetadata{Atespace: actorRef.Atespace, Name: actorRef.Name},
+		ActorTemplate: suspendTestTemplateRef(),
+		Status: &ateapi.ActorStatus{
+			State:            ateapi.ActorState_ACTOR_STATE_RUNNING,
+			AssignedNode:     wireTestAssignment().GetNodeName(),
+			WorkerAssignment: wireTestAssignment(),
+		},
+	})
+	seedWireWorker(t, ctx, persistence, assignmentOf(actor))
+
+	suspended, err := w.SuspendActor(ctx, actorRef, store.Precondition{}, suspendSync)
+	if err != nil {
+		t.Fatalf("SuspendActor: %v", err)
+	}
+	want := []store.ResolvedActor{{ActorUID: suspended.GetMetadata().GetUid(), ActorVersion: suspended.GetMetadata().GetVersion()}}
+	if diff := cmp.Diff(want, waiting.resolved); diff != "" {
+		t.Errorf("resolved actors mismatch (-want +got):\n%s", diff)
+	}
+}
+
 // TestSuspendActor_CheckpointError exercises checkpoint error policy through
 // the suspend workflow, including retrying the persisted snapshot.
 func TestSuspendActor_CheckpointError(t *testing.T) {

@@ -44,6 +44,8 @@ func (w *ActorWorkflow) DeleteActor(ctx context.Context, actorRef resources.Acto
 	if err != nil {
 		return nil, err
 	}
+	// A DELETING actor cannot resume, so it stops counting as waiting.
+	w.resolveWaiting(actor)
 
 	// DeleteActor will attempt best-effort cleanup across all steps, collecting any errors.
 	// If any step fails, errors are returned so the caller can retry, and the actor record

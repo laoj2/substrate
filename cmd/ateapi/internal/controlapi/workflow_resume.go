@@ -32,6 +32,7 @@ import (
 	"go.ate.dev/substrate/internal/hardware"
 	"go.ate.dev/substrate/internal/preview"
 	"go.ate.dev/substrate/internal/proto/ateletpb"
+	"go.ate.dev/substrate/internal/proto/autoscalerpb"
 	"go.ate.dev/substrate/internal/resources"
 	"go.ate.dev/substrate/internal/volume"
 	"google.golang.org/grpc/codes"
@@ -104,6 +105,20 @@ func (w *ActorWorkflow) ResumeActor(ctx context.Context, actorRef resources.Acto
 		return nil, false, err
 	}
 	defer lease.Close()
+
+	// Each attempt that found no room ends here. It runs before the lease is
+	// released, so the next holder resolves the actor only after this record.
+	defer func() {
+		if w.waiting == nil {
+			return
+		}
+		switch {
+		case errors.Is(err, errNoWorkerRoom):
+			w.recordWaiting(actor, actorTemplate)
+		case err == nil && resumed:
+			w.resolveWaiting(actor)
+		}
+	}()
 
 	actor, actorTemplate, err = w.loadActorForResume(leaseCtx, actorRef, precondition)
 	if err != nil {
@@ -685,6 +700,34 @@ func schedulingConstraints(actor *ateapi.Actor, tmpl *ateapi.ActorTemplate) sche
 		c.TemplateSelector = labels.SelectorFromSet(labels.Set(sel.GetMatchLabels()))
 	}
 	return c
+}
+
+// resolveWaiting tells the autoscaler that the actor no longer waits, at the
+// version of a write that resumed, suspended, or marked it for deletion.
+func (w *ActorWorkflow) resolveWaiting(actor *ateapi.Actor) {
+	if w.waiting != nil {
+		w.waiting.Resolve(actor.GetMetadata().GetUid(), actor.GetMetadata().GetVersion())
+	}
+}
+
+// recordWaiting records the actor for the autoscaler with the constraints of
+// the Schedule call that found no room, and the version of the actor that
+// ResumeActor loaded. PreferredNode is omitted because a new worker can land
+// on any node.
+func (w *ActorWorkflow) recordWaiting(actor *ateapi.Actor, actorTemplate *ateapi.ActorTemplate) {
+	snap := snapshotToResume(actor.GetStatus())
+	w.waiting.Record(store.WaitingActor{
+		ActorUID:     actor.GetMetadata().GetUid(),
+		ActorVersion: actor.GetMetadata().GetVersion(),
+		Actor: &autoscalerpb.WaitingActor{
+			SandboxClass:         snap.GetSandboxRuntime().GetSandboxClass(),
+			SnapshotRuntime:      requiredSnapshotRuntime(snap, actorTemplate),
+			RequiredCapabilities: snap.GetCapabilities().GetRequired(),
+			TemplateMatchLabels:  actorTemplate.GetWorkerSelector().GetMatchLabels(),
+			ActorMatchLabels:     actor.GetWorkerSelector().GetMatchLabels(),
+			Limits:               actorTemplate.GetResources().GetLimits(),
+		},
+	})
 }
 
 // snapshotToResume returns the snapshot ResumeActor restores from: the latest

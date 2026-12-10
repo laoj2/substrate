@@ -136,6 +136,8 @@ func (w *ActorWorkflow) SuspendActor(ctx context.Context, actorRef resources.Act
 		return nil, err
 	}
 	actor = finalized
+	// A resume that released its worker this soon can still have a row.
+	w.resolveWaiting(actor)
 	return actor, nil
 }
 
