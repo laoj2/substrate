@@ -23,6 +23,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 )
 
 const gpuResourceName = corev1.ResourceName("nvidia.com/gpu")
@@ -281,6 +282,39 @@ func TestWorkerPoolValidation(t *testing.T) {
 			wp.Spec.Template = gpuTemplate(corev1.ResourceList{gpuResourceName: resource.MustParse("1")}, nil)
 		},
 		wantErr: false,
+	}, {
+		name: "autoscaling with maxReplicas only",
+		mutate: func(wp *WorkerPool) {
+			wp.Spec.Autoscaling = &WorkerPoolAutoscaling{MaxReplicas: 5}
+		},
+		wantErr: false,
+	}, {
+		name: "autoscaling with equal bounds",
+		mutate: func(wp *WorkerPool) {
+			wp.Spec.Autoscaling = &WorkerPoolAutoscaling{MinReplicas: ptr.To[int32](3), MaxReplicas: 3}
+		},
+		wantErr: false,
+	}, {
+		name: "autoscaling without maxReplicas",
+		mutate: func(wp *WorkerPool) {
+			wp.Spec.Autoscaling = &WorkerPoolAutoscaling{}
+		},
+		wantErr: true,
+		errMsg:  "spec.autoscaling.maxReplicas: Required value",
+	}, {
+		name: "autoscaling minReplicas of 0",
+		mutate: func(wp *WorkerPool) {
+			wp.Spec.Autoscaling = &WorkerPoolAutoscaling{MinReplicas: ptr.To[int32](0), MaxReplicas: 5}
+		},
+		wantErr: true,
+		errMsg:  "spec.autoscaling.minReplicas in body should be greater than or equal to 1",
+	}, {
+		name: "autoscaling maxReplicas below minReplicas",
+		mutate: func(wp *WorkerPool) {
+			wp.Spec.Autoscaling = &WorkerPoolAutoscaling{MinReplicas: ptr.To[int32](4), MaxReplicas: 3}
+		},
+		wantErr: true,
+		errMsg:  "maxReplicas must be at least minReplicas",
 	}}
 
 	for _, tt := range tests {

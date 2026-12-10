@@ -112,6 +112,39 @@ type WorkerPoolSpec struct {
 	// +listType=map
 	// +listMapKey=name
 	SandboxClasses []WorkerPoolSandboxClass `json:"sandboxClasses,omitempty"`
+
+	// autoscaling sets the size bounds of a pool that a HorizontalPodAutoscaler
+	// sizes. ate-api-server then exports the number of workers the pool needs
+	// for its actors and for the actors that wait for room, as the
+	// ate.workerpool.recommended_workers metric. The HPA reads it and writes
+	// replicas. Without autoscaling, the pool keeps replicas, and actors that
+	// need more room go to a pool that has autoscaling.
+	//
+	// +optional
+	Autoscaling *WorkerPoolAutoscaling `json:"autoscaling,omitempty"`
+}
+
+// WorkerPoolAutoscaling holds the size bounds of an autoscaled WorkerPool. Set
+// the same bounds on the pool's HorizontalPodAutoscaler.
+//
+// +kubebuilder:validation:XValidation:rule="!has(self.minReplicas) || self.maxReplicas >= self.minReplicas",message="maxReplicas must be at least minReplicas"
+type WorkerPoolAutoscaling struct {
+	// minReplicas is the smallest recommended size. A new worker is a copy of
+	// a registered worker of the pool, so a pool with no workers cannot grow.
+	// Defaults to 1.
+	//
+	// +optional
+	// +kubebuilder:default=1
+	// +kubebuilder:validation:Minimum=1
+	MinReplicas *int32 `json:"minReplicas,omitempty"`
+
+	// maxReplicas is the largest recommended size. When the pool is at
+	// maxReplicas, actors that wait for room go to another pool that can host
+	// them.
+	//
+	// +required
+	// +kubebuilder:validation:Minimum=1
+	MaxReplicas int32 `json:"maxReplicas,omitempty"`
 }
 
 // WorkerPoolSandboxClass is one sandbox runtime family a WorkerPool runs.

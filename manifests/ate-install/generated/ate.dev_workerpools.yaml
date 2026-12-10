@@ -74,6 +74,38 @@ spec:
           spec:
             description: spec defines the desired state of WorkerPool
             properties:
+              autoscaling:
+                description: |-
+                  autoscaling sets the size bounds of a pool that a HorizontalPodAutoscaler
+                  sizes. ate-api-server then exports the number of workers the pool needs
+                  for its actors and for the actors that wait for room, as the
+                  ate.workerpool.recommended_workers metric. The HPA reads it and writes
+                  replicas. Without autoscaling, the pool keeps replicas, and actors that
+                  need more room go to a pool that has autoscaling.
+                properties:
+                  maxReplicas:
+                    description: |-
+                      maxReplicas is the largest recommended size. When the pool is at
+                      maxReplicas, actors that wait for room go to another pool that can host
+                      them.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  minReplicas:
+                    default: 1
+                    description: |-
+                      minReplicas is the smallest recommended size. A new worker is a copy of
+                      a registered worker of the pool, so a pool with no workers cannot grow.
+                      Defaults to 1.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                required:
+                - maxReplicas
+                type: object
+                x-kubernetes-validations:
+                - message: maxReplicas must be at least minReplicas
+                  rule: '!has(self.minReplicas) || self.maxReplicas >= self.minReplicas'
               replicas:
                 description: replicas is the number of worker pods to run.
                 format: int32
