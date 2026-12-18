@@ -196,6 +196,204 @@ func schedule(buf *[]int32, workers []*ateapi.Worker, constraints Constraints, p
 	return Placement{Worker: picked, Fidelity: fidelity, Booking: booking}
 }
 
+// scheduleMany places up to count identical actors meeting constraints onto
+// workers, mutating each chosen worker's Status.Allocated in place, and returns
+// how many fit. Each worker must be a private copy with a non-nil Status.
+//
+// It matches calling schedule in a loop with a deterministic picker ordered by
+// betterWorker, evaluating static constraints and booking once per worker.
+func scheduleMany(buf *[]batchCandidate, workers []*ateapi.Worker, constraints Constraints, count int) int {
+	if count <= 0 || len(workers) == 0 {
+		return 0
+	}
+	minFidelity := constraints.effectiveMinFidelity()
+
+	// 1. Fast path for a single worker: evaluate constraints and booking once,
+	// then book until full.
+	if len(workers) == 1 {
+		cand, ok := evalWorker(workers[0], 0, constraints, minFidelity)
+		if !ok {
+			return 0
+		}
+		bookInPlace(cand.worker, cand.cpu, cand.memory)
+		placed := 1
+		for placed < count && hasRoom(cand.worker, cand.cpu, cand.memory) {
+			bookInPlace(cand.worker, cand.cpu, cand.memory)
+			placed++
+		}
+		return placed
+	}
+
+	// 2. Fast path for a single actor: pick the best worker in one scan without
+	// building a heap.
+	if count == 1 {
+		var (
+			best  batchCandidate
+			found bool
+		)
+		for idx, w := range workers {
+			cand, ok := evalWorker(w, idx, constraints, minFidelity)
+			if !ok {
+				continue
+			}
+			if !found || candidateBetter(cand, best) {
+				best, found = cand, true
+			}
+		}
+		if !found {
+			return 0
+		}
+		bookInPlace(best.worker, best.cpu, best.memory)
+		return 1
+	}
+
+	// 3. Evaluate all eligible workers once and arrange them in a min-heap
+	// ordered by candidateBetter so h[0] is always the next worker to book.
+	var h []batchCandidate
+	if buf != nil {
+		h = (*buf)[:0]
+	}
+	for idx, w := range workers {
+		if cand, ok := evalWorker(w, idx, constraints, minFidelity); ok {
+			h = append(h, cand)
+		}
+	}
+	if len(h) == 0 {
+		if buf != nil {
+			*buf = h
+		}
+		return 0
+	}
+	initCandidateHeap(h)
+
+	// 4. Book the top worker repeatedly, sifting it down as its load grows or
+	// removing it once full.
+	placed := 0
+	for placed < count && len(h) > 0 {
+		bookInPlace(h[0].worker, h[0].cpu, h[0].memory)
+		placed++
+		if hasRoom(h[0].worker, h[0].cpu, h[0].memory) {
+			siftDownCandidate(h, 0)
+		} else {
+			last := len(h) - 1
+			h[0] = h[last]
+			h[last] = batchCandidate{}
+			h = h[:last]
+			if len(h) > 0 {
+				siftDownCandidate(h, 0)
+			}
+		}
+	}
+
+	// 5. Clear worker pointers before returning the backing slice to buf.
+	if buf != nil {
+		clear(h)
+		*buf = h[:0]
+	}
+	return placed
+}
+
+// batchCandidate caches the fields of one worker that do not change across a
+// WaitingGroup so scheduleMany evaluates static constraints and booking once.
+type batchCandidate struct {
+	worker    *ateapi.Worker
+	index     int
+	preferred bool
+	fidelity  ateapi.SnapshotFidelity
+	cpu       int64
+	memory    int64
+}
+
+// evalWorker matches filter's eligibility, tiering, and booking rules for one
+// worker.
+func evalWorker(w *ateapi.Worker, idx int, c Constraints, minFidelity ateapi.SnapshotFidelity) (batchCandidate, bool) {
+	if !matchesStatic(w, c) {
+		return batchCandidate{}, false
+	}
+	rt, fidelity := c.SnapshotRuntime.BestRuntime(w.GetStatus())
+	if fidelity < minFidelity {
+		return batchCandidate{}, false
+	}
+	memory, ok := bookedMemory(c.Limits, rt.GetActorOverhead())
+	if !ok {
+		return batchCandidate{}, false
+	}
+	cpu := c.Limits.GetCpuMillicores()
+	if !hasRoom(w, cpu, memory) {
+		return batchCandidate{}, false
+	}
+	return batchCandidate{
+		worker:    w,
+		index:     idx,
+		preferred: c.PreferredNode != "" && w.GetNodeName() == c.PreferredNode && fidelity >= ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY,
+		fidelity:  fidelity,
+		cpu:       cpu,
+		memory:    memory,
+	}, true
+}
+
+// candidateBetter ranks PreferredNode at MEMORY first, then higher fidelity,
+// then betterWorker, and breaks ties by original slice index.
+func candidateBetter(a, b batchCandidate) bool {
+	if a.preferred != b.preferred {
+		return a.preferred
+	}
+	if a.fidelity != b.fidelity {
+		return a.fidelity > b.fidelity
+	}
+	if betterWorker(a.worker, b.worker) {
+		return true
+	}
+	if betterWorker(b.worker, a.worker) {
+		return false
+	}
+	return a.index < b.index
+}
+
+// initCandidateHeap builds a binary min-heap in place ordered by candidateBetter.
+func initCandidateHeap(h []batchCandidate) {
+	for i := len(h)/2 - 1; i >= 0; i-- {
+		siftDownCandidate(h, i)
+	}
+}
+
+// siftDownCandidate restores the heap property starting at index i.
+func siftDownCandidate(h []batchCandidate, i int) {
+	n := len(h)
+	for {
+		left := 2*i + 1
+		if left >= n {
+			return
+		}
+		best := left
+		if right := left + 1; right < n && candidateBetter(h[right], h[left]) {
+			best = right
+		}
+		if !candidateBetter(h[best], h[i]) {
+			return
+		}
+		h[i], h[best] = h[best], h[i]
+		i = best
+	}
+}
+
+func hasRoom(w *ateapi.Worker, cpuMillicores, memoryBytes int64) bool {
+	booking := ateapi.Resources{CpuMillicores: cpuMillicores, MemoryBytes: memoryBytes}
+	return checkRoom(w, &booking)
+}
+
+// bookInPlace adds one actor's CPU, memory, and slot count to w.Status.Allocated.
+func bookInPlace(w *ateapi.Worker, cpuMillicores, memoryBytes int64) {
+	alloc := w.Status.Allocated
+	if alloc == nil {
+		alloc = &ateapi.WorkerResources{}
+		w.Status.Allocated = alloc
+	}
+	alloc.CpuMillicores += cpuMillicores
+	alloc.MemoryBytes += memoryBytes
+	alloc.Actors++
+}
+
 // filter returns the indices into workers that Schedule picks from, appending
 // into buf[:0], and their fidelity. With PreferredNode it scans that node's
 // workers at SNAPSHOT_FIDELITY_MEMORY first, and every worker at MinFidelity
@@ -289,7 +487,7 @@ func doesNotFit(workers []*ateapi.Worker, constraints Constraints) bool {
 type picker func(workers []*ateapi.Worker, candidates []int32) *ateapi.Worker
 
 // twoChoices samples two distinct candidates with intn (power of two choices)
-// and returns the one lessLoaded ranks first, or the first sample on a tie.
+// and returns the one betterWorker ranks first, or the first sample on a tie.
 func twoChoices(intn func(n int) int) picker {
 	return func(workers []*ateapi.Worker, candidates []int32) *ateapi.Worker {
 		if len(candidates) == 1 {
@@ -302,24 +500,32 @@ func twoChoices(intn func(n int) int) picker {
 		}
 		a := workers[candidates[i]]
 		b := workers[candidates[j]]
-		if lessLoaded(b, a) {
+		if betterWorker(b, a) {
 			return b
 		}
 		return a
 	}
 }
 
-// leastLoaded returns the candidate lessLoaded ranks first, or the first one on
-// a tie. ProposeWorkers picks with it, so each call and each ateapi replica
-// proposes the same sizes.
-func leastLoaded(workers []*ateapi.Worker, candidates []int32) *ateapi.Worker {
-	best := workers[candidates[0]]
-	for _, idx := range candidates[1:] {
-		if lessLoaded(workers[idx], best) {
-			best = workers[idx]
-		}
+// betterWorker reports whether a ranks ahead of b under the scheduling policy.
+// Both twoChoices and scheduleMany use it, so live placement and simulation
+// follow the same policy.
+func betterWorker(a, b *ateapi.Worker) bool {
+	return lessLoaded(a, b)
+}
+
+// dominantLoad returns the higher of actor-slot utilization and
+// compute-resource utilization.
+func dominantLoad(w *ateapi.Worker) float64 {
+	alloc := int64(w.GetStatus().GetAllocated().GetActors())
+	capActors := int64(w.GetStatus().GetCapacity().GetActors())
+	var slotLoad float64
+	if capActors > 0 {
+		slotLoad = float64(alloc) / float64(capActors)
+	} else if alloc > 0 {
+		slotLoad = 1
 	}
-	return best
+	return max(slotLoad, workerResourceUtilization(w))
 }
 
 // lessLoaded compares dominant utilization, the higher of actor-slot
@@ -327,17 +533,17 @@ func leastLoaded(workers []*ateapi.Worker, candidates []int32) *ateapi.Worker {
 // dimension can mark a worker as hot. Ties fall back to actor-slot utilization,
 // then to remaining actor slots.
 func lessLoaded(a, b *ateapi.Worker) bool {
+	aLoad := dominantLoad(a)
+	bLoad := dominantLoad(b)
+	if aLoad != bLoad {
+		return aLoad < bLoad
+	}
+
 	aAlloc := int64(a.GetStatus().GetAllocated().GetActors())
 	bAlloc := int64(b.GetStatus().GetAllocated().GetActors())
 	// checkRoom admits only workers with allocated < capacity, so capacity >= 1.
 	aCap := int64(a.GetStatus().GetCapacity().GetActors())
 	bCap := int64(b.GetStatus().GetCapacity().GetActors())
-
-	aLoad := max(float64(aAlloc)/float64(aCap), workerResourceUtilization(a))
-	bLoad := max(float64(bAlloc)/float64(bCap), workerResourceUtilization(b))
-	if aLoad != bLoad {
-		return aLoad < bLoad
-	}
 
 	// Compare slot utilization exactly via cross-multiplication.
 	if lhs, rhs := aAlloc*bCap, bAlloc*aCap; lhs != rhs {

@@ -47,7 +47,7 @@ func TestProposeWorkers(t *testing.T) {
 		testWorker("b-2").inPool("b").withCPUs(4).withUsedCPUs(3),
 	}
 	// eightFourTwo are actors of 8, 4, and 2 CPU. All three fit together on one
-	// worker of pool a. Only A2 or A3 fits on one worker of pool b.
+	// worker of pool a. Only the 4-CPU or 2-CPU actor fits on one worker of pool b.
 	eightFourTwo := []WaitingGroup{
 		waiting(1).withCPUs(2),
 		waiting(1).withCPUs(8),
@@ -98,6 +98,26 @@ func TestProposeWorkers(t *testing.T) {
 			want:    Proposal{Workers: nsSizes(map[string]int32{"a": 2, "b": 1})},
 		},
 		{
+			// Two actors fill c-1 (PreferredNode at MEMORY) first, then b-1
+			// (other node at MEMORY, smaller name than d-1), leaving d-1 and
+			// a-1 (ROOTFS only) empty.
+			name: "multi-actor group with PreferredNode: fills preferred MEMORY, then other MEMORY, before ROOTFS",
+			workers: []*workerBuilder{
+				testWorker("a-1").inPool("a").onNode("node-a").withCPUs(16).withBundle("new"),
+				testWorker("b-1").inPool("b").onNode("node-b").withCPUs(4).withBundle("old"),
+				testWorker("c-1").inPool("c").onNode("node-c").withCPUs(4).withBundle("old"),
+				testWorker("d-1").inPool("d").onNode("node-d").withCPUs(4).withBundle("old"),
+			},
+			pools: []Pool{
+				pool("a").withReplicas(1).withMaxReplicas(5),
+				pool("b").withReplicas(1).withMaxReplicas(5),
+				pool("c").withReplicas(1).withMaxReplicas(5),
+				pool("d").withReplicas(1).withMaxReplicas(5),
+			},
+			waiting: []WaitingGroup{waiting(2).withCPUs(4).withSnapshot("old").withPreferredNode("node-c")},
+			want:    Proposal{Workers: nsSizes(map[string]int32{"a": 0, "b": 1, "c": 1, "d": 0})},
+		},
+		{
 			name:    "worker with no actors: not counted",
 			workers: sixFree(testWorker("a-3").inPool("a").withCPUs(16)),
 			pools:   []Pool{pool("a").withReplicas(3).withMaxReplicas(5)},
@@ -119,7 +139,7 @@ func TestProposeWorkers(t *testing.T) {
 		},
 		{
 			// The pool is at its limit, so only the pending worker can
-			// host A1.
+			// host the waiting actor.
 			name:    "pending worker: takes the actor",
 			workers: sixFree(),
 			pools:   []Pool{pool("a").withReplicas(3).withMaxReplicas(3)},
@@ -362,6 +382,26 @@ func TestProposeWorkers(t *testing.T) {
 			want: Proposal{Workers: nsSizes(map[string]int32{"a": 1, "b": 2})},
 		},
 		{
+			// The four 1-CPU pool-a actors fit on a-1, so selectPool does not
+			// count them toward pool a and picks pool b for the 8-CPU actor and
+			// the two 4-CPU pool-b actors together.
+			name: "smaller actors that fit existing workers: not counted by selectPool",
+			workers: []*workerBuilder{
+				testWorker("a-1").inPool("a").withCPUs(16).withUsedCPUs(12),
+				testWorker("b-1").inPool("b").withCPUs(16).withUsedCPUs(16),
+			},
+			pools: []Pool{
+				pool("a").withReplicas(1).withMaxReplicas(5),
+				pool("b").withReplicas(1).withMaxReplicas(5),
+			},
+			waiting: []WaitingGroup{
+				waiting(1).withCPUs(8),
+				waiting(2).withCPUs(4).withActorSelector(labels.Set{"pool": "b"}),
+				waiting(4).withCPUs(1).withActorSelector(labels.Set{"pool": "a"}),
+			},
+			want: Proposal{Workers: nsSizes(map[string]int32{"a": 1, "b": 2})},
+		},
+		{
 			name: "tie between pools: smallest namespace grows",
 			workers: []*workerBuilder{
 				testWorker("a-1").inPool("a").inNamespace("ns-2").withCPUs(16).withUsedCPUs(16),
@@ -378,7 +418,7 @@ func TestProposeWorkers(t *testing.T) {
 			}},
 		},
 		{
-			// Best fit would put A1 on a-1 and leave a-2 empty.
+			// Best fit would put the waiting actor on a-1 and leave a-2 empty.
 			name: "idle and used workers: idle worker takes the actor",
 			workers: []*workerBuilder{
 				testWorker("a-1").inPool("a").withCPUs(16).withUsedCPUs(10),
@@ -418,8 +458,8 @@ func TestProposeWorkers(t *testing.T) {
 			want:    Proposal{Workers: nsSizes(map[string]int32{"a": 1, "b": 0})},
 		},
 		{
-			// Smallest first would put A1 and A2 on one new worker, then A3 and A4
-			// on one new worker each.
+			// Smallest first would put both 4-CPU actors on one new worker, then
+			// each 6-CPU actor on its own worker.
 			name:    "actors of different sizes: largest go first",
 			workers: []*workerBuilder{testWorker("a-1").inPool("a").withCPUs(10).withUsedCPUs(10)},
 			pools:   []Pool{pool("a").withReplicas(1).withMaxReplicas(5)},
@@ -447,6 +487,47 @@ func TestProposeWorkers(t *testing.T) {
 			pools:   []Pool{pool("a").withReplicas(1).withMaxReplicas(3)},
 			waiting: []WaitingGroup{waiting(5).withCPUs(8)},
 			want:    Proposal{Workers: nsSizes(map[string]int32{"a": 3}), Unplaced: 1},
+		},
+		{
+			// On the first new worker (3 remaining), both pools fit two 8-CPU
+			// actors (0 CPU left), so pool a wins the tie. On the second new
+			// worker (1 remaining), selectPool must re-evaluate and pick pool b
+			// because it fits the remaining 8-CPU actor and the 2-CPU 48-GiB
+			// actor together.
+			name: "selectPool re-evaluates once remaining count drops below one worker",
+			workers: []*workerBuilder{
+				testWorker("a-1").inPool("a").withCPUs(16).withMemoryGiB(16).withUsedCPUs(16),
+				testWorker("b-1").inPool("b").withCPUs(16).withMemoryGiB(64).withUsedCPUs(16),
+			},
+			pools: []Pool{
+				pool("a").withReplicas(1).withMaxReplicas(5),
+				pool("b").withReplicas(1).withMaxReplicas(5),
+			},
+			waiting: []WaitingGroup{
+				waiting(3).withCPUs(8).withMemoryGiB(4),
+				waiting(1).withCPUs(2).withMemoryGiB(48),
+			},
+			want: Proposal{Workers: nsSizes(map[string]int32{"a": 2, "b": 2})},
+		},
+		{
+			// One 0-CPU 48-GiB actor fills b-1's memory; the second stays in
+			// leftovers. Even after two 8-CPU actors use all 16 CPUs of a trial
+			// worker, pool b still fits the 0-CPU 48-GiB actor, so selectPool
+			// must not stop scanning remaining groups on CPU exhaustion alone.
+			name: "selectPool still considers zero-CPU groups after a trial worker fills CPU",
+			workers: []*workerBuilder{
+				testWorker("a-1").inPool("a").withCPUs(16).withMemoryGiB(16).withUsedCPUs(16),
+				testWorker("b-1").inPool("b").withCPUs(16).withMemoryGiB(64).withUsedCPUs(16),
+			},
+			pools: []Pool{
+				pool("a").withReplicas(1).withMaxReplicas(5),
+				pool("b").withReplicas(1).withMaxReplicas(5),
+			},
+			waiting: []WaitingGroup{
+				waiting(2).withCPUs(8).withMemoryGiB(4),
+				waiting(2).withCPUs(0).withMemoryGiB(48),
+			},
+			want: Proposal{Workers: nsSizes(map[string]int32{"a": 1, "b": 2})},
 		},
 		{
 			name: "pool reaches its limit: other pool gets the rest",
@@ -572,6 +653,43 @@ func TestProposeWorkers(t *testing.T) {
 			pools:   []Pool{pool("a").withReplicas(2).withMaxReplicas(5)},
 			waiting: []WaitingGroup{waiting(4).withCPUs(12)},
 			want:    Proposal{Workers: nsSizes(map[string]int32{"a": 5}), Unplaced: 1},
+		},
+		{
+			name: "rollout surge with empty UNAVAILABLE surge worker: does not hide scale-up",
+			workers: []*workerBuilder{
+				testWorker("a-1").inPool("a").withCPUs(16).withUsedCPUs(16).createdAt(1),
+				testWorker("a-2").inPool("a").withCPUs(16).withUsedCPUs(16).createdAt(2),
+				testWorker("a-3").inPool("a").withCPUs(16).createdAt(3).withState(ateapi.WorkerState_WORKER_STATE_UNAVAILABLE),
+			},
+			pools:   []Pool{pool("a").withReplicas(2).withMaxReplicas(5)},
+			waiting: []WaitingGroup{waiting(2).withCPUs(12)},
+			want:    Proposal{Workers: nsSizes(map[string]int32{"a": 4})},
+		},
+		{
+			name: "rollout surge on capped pool: empty surge worker does not absorb actors for autoscaled pool",
+			workers: []*workerBuilder{
+				testWorker("a-1").inPool("a").withCPUs(16).withUsedCPUs(16).createdAt(1),
+				testWorker("a-2").inPool("a").withCPUs(16).withUsedCPUs(16).createdAt(2),
+				testWorker("a-3").inPool("a").withCPUs(16).createdAt(3).withState(ateapi.WorkerState_WORKER_STATE_UNAVAILABLE),
+				testWorker("b-1").inPool("b").withCPUs(16).withUsedCPUs(16).createdAt(1),
+			},
+			pools: []Pool{
+				pool("a").withReplicas(2).withMaxReplicas(2),
+				pool("b").withReplicas(1).withMaxReplicas(5),
+			},
+			waiting: []WaitingGroup{waiting(1).withCPUs(12)},
+			want:    Proposal{Workers: nsSizes(map[string]int32{"a": 2, "b": 2})},
+		},
+		{
+			name: "rollout surge with two empty workers: keeps the newer worker",
+			workers: []*workerBuilder{
+				testWorker("a-1").inPool("a").withCPUs(4).createdAt(1),
+				testWorker("a-2").inPool("a").withCPUs(16).createdAt(2),
+				testWorker("a-3").inPool("a").withCPUs(16).withUsedCPUs(16).createdAt(3),
+			},
+			pools:   []Pool{pool("a").withReplicas(2).withMaxReplicas(5)},
+			waiting: []WaitingGroup{waiting(1).withCPUs(12)},
+			want:    Proposal{Workers: nsSizes(map[string]int32{"a": 2})},
 		},
 		{
 			name:    "sandbox class mismatch: other class pool does not grow",
@@ -712,6 +830,13 @@ func TestProposeWorkers(t *testing.T) {
 			want:    Proposal{Workers: nsSizes(map[string]int32{"a": 1})},
 		},
 		{
+			name:    "zero spec.replicas with empty active worker and waiting actor: grows from zero",
+			workers: []*workerBuilder{testWorker("a-1").inPool("a").withCPUs(16)},
+			pools:   []Pool{pool("a").withReplicas(0).withMaxReplicas(5)},
+			waiting: []WaitingGroup{waiting(1).withCPUs(12)},
+			want:    Proposal{Workers: nsSizes(map[string]int32{"a": 1})},
+		},
+		{
 			name:    "spec.replicas above maxReplicas: pending workers used, no new workers added",
 			workers: []*workerBuilder{testWorker("a-1").inPool("a").withCPUs(16).withUsedCPUs(16)},
 			pools:   []Pool{pool("a").withReplicas(3).withMaxReplicas(2)},
@@ -787,6 +912,81 @@ func TestProposeWorkers(t *testing.T) {
 	}
 }
 
+// TestScheduleManyMatchesSchedule verifies that scheduleMany produces the same
+// placements and final allocations as calling schedule in a loop with a
+// deterministic picker ordered by betterWorker.
+func TestScheduleManyMatchesSchedule(t *testing.T) {
+	deterministicPick := func(workers []*ateapi.Worker, candidates []int32) *ateapi.Worker {
+		best := workers[candidates[0]]
+		for _, idx := range candidates[1:] {
+			if betterWorker(workers[idx], best) {
+				best = workers[idx]
+			}
+		}
+		return best
+	}
+
+	fleetBuilders := func() []*workerBuilder {
+		return []*workerBuilder{
+			testWorker("w-0").inPool("a").onNode("node-a").withCPUs(8).withUsedCPUs(2).withBundle("new"),
+			testWorker("w-1").inPool("a").onNode("node-b").withCPUs(8).withUsedCPUs(0).withBundle("old"),
+			testWorker("w-2").inPool("b").onNode("node-c").withCPUs(8).withUsedCPUs(4).withBundle("old").withOverheadGiB(2),
+			testWorker("w-3").inPool("b").onNode("node-c").withCPUs(8).withUsedCPUs(0).withBundle("new"),
+			testWorker("w-4").inPool("c").onNode("node-d").withCPUs(4).withMaxActors(2).withBundle("old"),
+		}
+	}
+
+	tests := []struct {
+		name  string
+		group WaitingGroup
+	}{
+		{
+			name:  "spread across mixed load and capacities",
+			group: waiting(10).withCPUs(2),
+		},
+		{
+			name:  "PreferredNode with MEMORY and ROOTFS fallback",
+			group: waiting(12).withCPUs(2).withSnapshot("old").withPreferredNode("node-c"),
+		},
+		{
+			name:  "single actor",
+			group: waiting(1).withCPUs(2).withSnapshot("old").withPreferredNode("node-c"),
+		},
+		{
+			name:  "selector subset",
+			group: waiting(8).withCPUs(2).withActorSelector(labels.Set{"pool": "b"}),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			wantWorkers := build(fleetBuilders())
+			gotWorkers := build(fleetBuilders())
+
+			buf := new([]int32)
+			wantPlaced := 0
+			for range tc.group.Count {
+				p := schedule(buf, wantWorkers, tc.group.Constraints, deterministicPick)
+				if p.Worker == nil {
+					break
+				}
+				bookInPlace(p.Worker, p.Booking.GetCpuMillicores(), p.Booking.GetMemoryBytes())
+				wantPlaced++
+			}
+
+			var candBuf []batchCandidate
+			gotPlaced := scheduleMany(&candBuf, gotWorkers, tc.group.Constraints, tc.group.Count)
+
+			if gotPlaced != wantPlaced {
+				t.Errorf("scheduleMany() placed %d actors, want %d", gotPlaced, wantPlaced)
+			}
+			if diff := cmp.Diff(wantWorkers, gotWorkers, protocmp.Transform()); diff != "" {
+				t.Errorf("scheduleMany() allocations mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 // workerBuilder builds a worker for TestProposeWorkers. Each method changes the
 // worker and returns it, so calls chain.
 type workerBuilder struct {
@@ -812,6 +1012,11 @@ func (t *workerBuilder) inPool(name string) *workerBuilder {
 
 func (t *workerBuilder) inNamespace(namespace string) *workerBuilder {
 	t.w.WorkerNamespace = namespace
+	return t
+}
+
+func (t *workerBuilder) onNode(node string) *workerBuilder {
+	t.w.NodeName = node
 	return t
 }
 
@@ -965,6 +1170,11 @@ func (g WaitingGroup) withSnapshot(hash string) WaitingGroup {
 func (g WaitingGroup) withSnapshotClass(class, hash string) WaitingGroup {
 	g.Constraints.SnapshotRuntime = hardware.NewRequirement(sandboxRuntime(class, "amd64", hash))
 	g.Constraints.MinFidelity = ateapi.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS
+	return g
+}
+
+func (g WaitingGroup) withPreferredNode(node string) WaitingGroup {
+	g.Constraints.PreferredNode = node
 	return g
 }
 
